@@ -36,7 +36,7 @@ export async function POST(req: Request) {
     const id = input.id
     if (result.state === 'pending') after(async () => {
       const officeUrl = process.env.HOMEVALUE_INTEGRATED_OFFICE_URL || process.env.NEXDOOR_OFFICE_URL
-      const access = process.env.VERCEL_ENV === 'preview' && process.env.HOMEVALUE_INTEGRATED_OFFICE_URL
+      const access = process.env.VERCEL_ENV === 'preview' && officeUrl && new URL(officeUrl).hostname.endsWith('.vercel.app') && process.env.HOMEVALUE_INTEGRATED_OFFICE_URL
         ? process.env.HOMEVALUE_OFFICE_PREVIEW_ACCESS : undefined
       await deliverDue(rpc, { officeUrl, token:process.env.HOMEVALUE_OFFICE_SYNC_TOKEN }, id, (url, options) => {
         const headers = new Headers(options?.headers)
