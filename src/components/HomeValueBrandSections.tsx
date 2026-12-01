@@ -112,14 +112,14 @@ export default function HomeValueBrandSections() {
         <div className="homevalue-section-inner homevalue-offer-panel">
           <div>
             <p className="homevalue-eyebrow">For homeowners considering a sale</p>
-            <h2>Selling soon? 1% commission, 0% GST.</h2>
+            <h2>NexDoor selling fees</h2>
             <p>
-              Available for the first 100 appointed selling clients. HomeValue remains
-              free whether you are selling, buying, upgrading or just checking.
+              HDB selling from 1.5%. Private property selling from 1%.
+              Your HomeValue estimate is free.
             </p>
           </div>
-          <a href={pathname === '/' ? '/free-property-valuation-singapore' : '#valuation-form-card'}>
-            Check Your Value First
+          <a href="https://www.nexdoor.sg/services">
+            View selling services
           </a>
         </div>
       </section>
