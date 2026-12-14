@@ -144,8 +144,14 @@ class Reference:
                 key = comparable(source, data)
                 if key:
                     self.shared[key].add(ref)
-            elif {source, row["source"]} == {REALIS, URA} and data["project"]:
-                self.candidates["cross", data["project"], data["period"][:7], data["price"]].add(ref)
+            elif {source, row["source"]} == {REALIS, URA}:
+                if data["project"]:
+                    self.candidates["cross", data["project"], data["period"][:7], data["price"]].add(ref)
+                # Legacy ura_private rows can contain a full unit and day. Use
+                # them as conflict evidence only, never as a confirmed match.
+                if source == REALIS and "#" in (data["address"] or ""):
+                    address = core.normalize_transaction_address(data["address"])
+                    self.candidates["cross_unit_day", address, data["period"]].add(ref)
 
     def compare(self, records):
         source = self.source
@@ -178,17 +184,24 @@ class Reference:
             refs = related | occupants
             prior_ref = ("source", (r.fingerprint, r.occurrence))
             different_prior = any(ref[0] == "source" and ref != prior_ref for ref in refs)
+            cross = set()
+            if data.get("project"):
+                cross.update(self.candidates.get(
+                    ("cross", data["project"], data["period"][:7], data["price"]), ()))
+            if source == REALIS and data["unit_identity"]:
+                cross.update(self.candidates.get(
+                    ("cross_unit_day", data["unit_identity"], data["period"]), ()))
+            if cross:
+                flags.add("possible_cross_source_overlap")
+            if source == REALIS and len(cross | {ref for ref in refs if ref[0] == "live"}) > 1:
+                flags.add("multiple_live_candidates")
             live_matches = self.shared.get(shared, set())
             r.matched_live = bool(
                 len(live_matches) == 1 and r.occurrence == 1
                 and len(shared_variants[shared]) == 1
                 and (source == HDB or data["unit_identity"])
-                and not different_prior
+                and not different_prior and not flags
             )
-            if data.get("project") and self.candidates.get(
-                ("cross", data["project"], data["period"][:7], data["price"])
-            ):
-                flags.add("possible_cross_source_overlap")
             accounted = {prior_ref}
             if r.matched_live:
                 accounted.update(live_matches)
@@ -257,27 +270,52 @@ def day_coverage(days):
                 unobserved_intervals=gaps)
 
 
-def run(source, files, *, prior=(), live=None, start=None, end=None):
+def snapshot_delta(previous, current):
+    """Compare validated, same-window snapshots. A loss is not proof of withdrawal."""
+    losses = previous - current
+    missing = sum(key not in current for key in losses)
+    return dict(status="compared", missing_fingerprints=missing,
+                reduced_fingerprints=len(losses) - missing, missing_occurrences=losses.total())
+
+
+def run(source, files, *, prior=(), live=None, start=None, end=None, complete_snapshots=False):
     if start:
         period(start)
     if end:
         period(end)
+    if start and end and start > end:
+        raise ValueError("invalid window")
+    if complete_snapshots and not (start and end and len(prior) == len(files) == 1):
+        raise ValueError("declare one complete file per side and both month boundaries")
     reference = Reference(source, read_file(live, None)[1] if live else None)
     reports = []
     combined = Counter()
     days = set()
     checked = set()
+    snapshots = []
     for history, paths in ((True, prior), (False, files)):
         for path in paths:
             checksum, rows = read_file(path, source)
             # A previous export does not prove that its rows reached the database.
-            if checksum in reference.files and (history or not live or checksum in checked):
+            if checksum in reference.files and (history or checksum in checked):
                 if not history:
                     reports.append(dict(sha256=checksum, outcome="repeated_file", proposed_additions=0))
                 continue
             replay = checksum in reference.files
             reference.files.add(checksum)
             records = list(stage(source, rows))
+            months = Counter()
+            for record in records:
+                if record.normalised:
+                    month = record.normalised["period"][:7]
+                    months[month] += 1
+                    if (start and month < start) or (end and month > end):
+                        record.conflict_codes.add("outside_window")
+            if complete_snapshots:
+                incomplete = (coverage(months, start, end)["missing_months"]
+                              or any(r.validation_codes or "outside_window" in r.conflict_codes
+                                     for r in records))
+                snapshots.append(None if incomplete else Counter(r.fingerprint for r in records))
             reference.compare(records)
             if history:
                 if any(r.validation_codes for r in records):
@@ -289,13 +327,13 @@ def run(source, files, *, prior=(), live=None, start=None, end=None):
             results = Counter(r.result for r in records)
             conflicts = Counter(code for r in records for code in r.conflict_codes)
             errors = Counter(code for r in records for code in r.validation_codes)
-            months = Counter(r.normalised["period"][:7] for r in records if r.normalised)
             combined.update(months)
             window = coverage(months)
             review = conflicts or errors or not records or window["missing_months"]
+            outcome = "repeated_file" if replay and not live else "reconciled"
             reports.append(dict(
                 sha256=checksum, rows=len(records), coverage=window, replay_of_prior=replay,
-                outcome="review_required" if review else "reconciled",
+                outcome="review_required" if review else outcome,
                 exact_matches=results["exact"], proposed_additions=results["new"],
                 matched_prior=sum(r.matched_prior for r in records),
                 matched_live=sum(r.matched_live for r in records) if live else None,
@@ -309,9 +347,16 @@ def run(source, files, *, prior=(), live=None, start=None, end=None):
         window["sale_dates"] = day_coverage(days)
     review = bool(window["missing_months"] or window.get("sale_dates", {}).get("unobserved_intervals")
                   or not combined or any(b["outcome"] == "review_required" for b in reports))
-    return dict(mode="offline_dry_run", source=source, parser_version=VERSION, review_required=review,
-                live_snapshot_supplied=bool(live), prior_files=len(prior),
-                coverage=window, batches=reports)
+    report = dict(mode="offline_dry_run", source=source, parser_version=VERSION, review_required=review,
+                  live_snapshot_supplied=bool(live), prior_files=len(prior),
+                  coverage=window, batches=reports)
+    if complete_snapshots:
+        comparison = (dict(status="unverified") if None in snapshots else snapshot_delta(*snapshots))
+        report["snapshot_comparison"] = comparison
+        if comparison["status"] == "unverified" or comparison["missing_occurrences"]:
+            report["review_required"] = True
+            reports[0]["outcome"] = "review_required"
+    return report
 
 
 def main(argv=None):
@@ -321,6 +366,8 @@ def main(argv=None):
     parser.add_argument("--live", type=Path, help="Local property_transactions_v2 snapshot")
     parser.add_argument("--start", help="Expected first YYYY-MM")
     parser.add_argument("--end", help="Expected last YYYY-MM")
+    parser.add_argument("--complete-snapshots", action="store_true",
+                        help="Compare one prior and one current complete export for the same --start/--end")
     parser.add_argument("files", nargs="+", type=Path)
     try:
         report = run(**vars(parser.parse_args(argv)))

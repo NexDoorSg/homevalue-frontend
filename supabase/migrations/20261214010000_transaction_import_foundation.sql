@@ -18,6 +18,7 @@ CREATE TABLE transaction_import.batches (
         CHECK (outcome IN ('pending', 'reconciled', 'review_required', 'failed')),
     failure_code text,
     UNIQUE (source, file_sha256),
+    UNIQUE (id, source),
     CHECK ((period_start IS NULL) = (period_end IS NULL)),
     CHECK (period_end >= period_start AND extract(day FROM period_start) = 1
                                      AND extract(day FROM period_end) = 1),
@@ -29,7 +30,9 @@ CREATE TABLE transaction_import.batches (
 -- One row per input occurrence, including invalid and indistinguishable rows.
 -- A fingerprint is evidence for comparison, never a global transaction ID.
 CREATE TABLE transaction_import.records (
-    batch_id uuid NOT NULL REFERENCES transaction_import.batches,
+    batch_id uuid NOT NULL,
+    source text NOT NULL,
+    FOREIGN KEY (batch_id, source) REFERENCES transaction_import.batches (id, source),
     row_number bigint NOT NULL CHECK (row_number > 0),
     raw_fields jsonb NOT NULL,
     normalised jsonb,
@@ -51,25 +54,50 @@ CREATE TABLE transaction_import.records (
     PRIMARY KEY (batch_id, row_number),
     UNIQUE (batch_id, fingerprint, occurrence),
     CHECK (jsonb_typeof(normalised) = 'object'),
-    CHECK (normalised IS NULL OR (CASE normalised->>'precision'
-        WHEN 'month' THEN normalised->>'period' ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'
-                          AND normalised->>'unit_identity' IS NULL
-        WHEN 'day' THEN normalised->>'period' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    -- Cast only a validated first of month, then check the actual month length.
+    CHECK (normalised IS NULL OR (CASE
+        WHEN source IN ('ura_private', 'data_gov_hdb') THEN
+            normalised->>'precision' = 'month'
+            AND normalised->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])$'
+            AND normalised->>'unit_identity' IS NULL
+        WHEN source = 'realis' AND normalised->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-[0-9]{2}$' THEN
+            normalised->>'precision' = 'day'
+            AND right(normalised->>'period', 2)::int BETWEEN 1 AND
+                extract(day FROM (left(normalised->>'period', 7) || '-01')::date + interval '1 month - 1 day')
         ELSE false END) IS TRUE),
+    CHECK (source <> 'ura_private' OR (matched_live IS NOT TRUE AND
+           position('#' IN coalesce(normalised->>'address', '')) = 0 AND
+           (result = 'invalid' OR conflict_codes @> ARRAY['live_key_unknown']))),
     CHECK (normalised->>'unit_identity' IS NULL OR
-           (normalised->>'bulk' IS DISTINCT FROM 'true'
-            AND normalised->>'multi_unit' IS DISTINCT FROM 'true')),
+           (normalised->>'unit_identity' ~ '^[0-9]+[A-Z]? [^#]+ #0*[1-9][0-9]*-0*[1-9][0-9]*$'
+            AND coalesce(normalised->>'bulk', 'false') = 'false'
+            AND coalesce(normalised->>'multi_unit', 'false') = 'false'
+            AND coalesce(normalised->>'number_of_units', '1') = '1')),
+    CHECK (source <> 'realis' OR normalised->>'unit_identity' IS NOT NULL OR
+           (matched_live IS NOT TRUE AND result <> 'potential_correction' AND
+            (normalised IS NULL OR conflict_codes @> ARRAY['unresolved_unit'] OR
+             (coalesce(normalised->>'property_type', '') IN ('Terrace House', 'Semi-Detached House', 'Detached House')
+              AND normalised->>'area_basis' IS DISTINCT FROM 'STRATA'
+              AND coalesce(normalised->>'classification', '') NOT LIKE 'STRATA %'
+              AND nullif(btrim(normalised->>'address'), '') IS NOT NULL
+              AND position('#' IN coalesce(normalised->>'address', '')) = 0)))),
+    CHECK (matched_live IS NOT TRUE OR (occurrence = 1 AND
+           NOT conflict_codes && ARRAY['multiple_live_candidates','possible_cross_source_overlap',
+                                       'unresolved_unit','live_disagreement','prior_unconfirmed_in_snapshot'])),
     CHECK ((result = 'exact') = (matched_prior OR coalesce(matched_live, false))),
+    CHECK (array_position(validation_codes, NULL) IS NULL AND array_position(conflict_codes, NULL) IS NULL),
     CHECK (CASE WHEN result = 'invalid'
         THEN normalised IS NULL AND fingerprint IS NULL AND occurrence IS NULL
              AND cardinality(validation_codes) > 0
         ELSE normalised IS NOT NULL AND fingerprint IS NOT NULL AND occurrence IS NOT NULL
+             AND cardinality(validation_codes) = 0
         END),
     CHECK (result NOT IN ('potential_correction', 'ambiguous') OR cardinality(conflict_codes) > 0),
     CHECK (review_status <> 'not_required' OR
            (result IN ('exact', 'new') AND cardinality(conflict_codes) = 0
                                       AND cardinality(validation_codes) = 0)),
     CHECK ((review_status = 'reviewed') = (reviewed_at IS NOT NULL)),
+    CHECK (reviewed_by IS NULL OR btrim(reviewed_by) <> ''),
     CHECK ((review_status = 'reviewed') = (reviewed_by IS NOT NULL))
 );
 CREATE INDEX records_fingerprint ON transaction_import.records (fingerprint);

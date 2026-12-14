@@ -262,3 +262,125 @@ class OfflineCLI(unittest.TestCase):
         self.assertEqual(report["coverage"]["sale_dates"]["unobserved_intervals"],
                          [dict(start="2026-08-26", end="2026-08-31", days=6)])
         self.assertNotIn("sale_dates", run(HDB, [self.fixture("flat.json", [hdb()])])["coverage"])
+
+
+class ReconciliationRegressions(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.live = dict(source=REALIS, address=realis()["address"], transaction_date="2026-01-28",
+                         transaction_price="1000000.50", project_name="TEST COURT",
+                         floor_area_sqm=95, unit_type="Apartment", property_subtype="SubSale")
+
+    def fixture(self, name, rows):
+        path = self.root / name
+        path.write_text(json.dumps(rows))
+        return path
+
+    def test_exact_does_not_hide_other_live_unit_day_candidates(self):
+        for changes in [dict(transaction_price="900000"),
+                        dict(address="12A SYNTHETIC RD #04-09")]:
+            for prior in [[], [realis()]]:
+                row, = compare(REALIS, [realis()], prior=prior, live=[self.live, dict(self.live, **changes)])
+                self.assertFalse(row.matched_live)
+                self.assertIn("multiple_live_candidates", row.conflict_codes)
+                self.assertEqual(row.result, "exact" if prior else "ambiguous")
+
+    def test_legacy_unit_day_conflicts_are_not_clean_additions(self):
+        legacy = dict(self.live, source=URA, address="12A SYNTHETIC RD #04-09",
+                      project_name="TEST-COURT", transaction_price="900000")
+        row, = compare(REALIS, [realis()], live=[legacy])
+        self.assertEqual(row.result, "ambiguous")
+        self.assertIn("possible_cross_source_overlap", row.conflict_codes)
+        for change in [dict(address="12B SYNTHETIC RD #04-09"), dict(transaction_date="2026-01-29")]:
+            other, = compare(REALIS, [realis()], live=[dict(legacy, **change)])
+            self.assertEqual(other.result, "new")
+        both, = compare(REALIS, [realis()], live=[legacy, self.live])
+        self.assertFalse(both.matched_live)
+        self.assertEqual(both.result, "ambiguous")
+
+    def test_strata_without_known_unit_requires_review(self):
+        for kind in ("Condominium", "Apartment", "Executive Condominium", "EC"):
+            for suffix in ("", " #00-00", " #04-00", " #B1-04", " 04-08"):
+                row, = compare(REALIS, [realis(property_type=kind, address="12A SYNTHETIC ROAD"+suffix)])
+                self.assertIsNone(row.normalised["unit_identity"])
+                self.assertIn("unresolved_unit", row.conflict_codes)
+                self.assertEqual(row.result, "ambiguous")
+        landed, = compare(REALIS, [realis(property_type="Terrace House", type_of_area="Land",
+                                            address="12A SYNTHETIC ROAD")])
+        self.assertEqual(landed.result, "new")
+        self.assertFalse(landed.conflict_codes)
+
+    def test_api_unit_text_never_becomes_normalized_evidence(self):
+        row, = stage(URA, [ura(address="12 TEST ROAD #04-09")])
+        self.assertEqual(row.result, "invalid")
+        self.assertIsNone(row.normalised)
+        self.assertIn("unexpected_api_unit", row.validation_codes)
+
+    def test_critical_alias_conflicts_and_equivalent_values(self):
+        for fields in [{"Transacted Price ($)": "999"}, {"Sale Date": "29 Jan 2026"},
+                       {"Address": "12A SYNTHETIC ROAD #04-10"}, {"Number of Units": 2},
+                       {"Area (SQM)": 96}, {"Project Name": "OTHER"}]:
+            row, = stage(REALIS, [realis(**fields)])
+            self.assertEqual(row.result, "invalid")
+            self.assertIn("conflicting_aliases", row.validation_codes)
+        row, = stage(REALIS, [realis(price="1000000.5", **{"Sale Date": "28 Jan 2026",
+                                                        "Address": "12a synthetic road #04-09"})])
+        self.assertEqual(row.result, "new")
+
+    def test_complete_only_detects_losses_and_reduced_counts(self):
+        a, b = realis(), realis(address="12A SYNTHETIC ROAD #04-10")
+        old = self.fixture("old", [a, a, b])
+        now = self.fixture("now", [a])
+        args = dict(prior=[old], start="2026-01", end="2026-01")
+        partial = run(REALIS, [now], **args)
+        self.assertNotIn("snapshot_comparison", partial)
+        report = run(REALIS, [now], complete_snapshots=True, **args)
+        self.assertTrue(report["review_required"])
+        comparison = report["snapshot_comparison"]
+        self.assertEqual(comparison["missing_fingerprints"], 1)
+        self.assertEqual(comparison["reduced_fingerprints"], 1)
+        self.assertEqual(comparison["missing_occurrences"], 2)
+        self.assertNotIn("SYNTHETIC", json.dumps(report))
+
+    def test_snapshot_window_required_and_incomplete_data_does_not_imply_withdrawals(self):
+        prior = self.fixture("old", [realis()])
+        for args in [{}, dict(prior=[prior]), dict(start="2026-01", end="2026-01")]:
+            with self.assertRaises(ValueError):
+                run(REALIS, [prior], complete_snapshots=True, **args)
+        for bad in [[realis(transacted_price="")], [realis(sale_date_iso="2026-02-01")], []]:
+            new = self.fixture("new", bad)
+            report = run(REALIS, [new], prior=[prior], start="2026-01", end="2026-01",
+                         complete_snapshots=True)
+            self.assertTrue(report["review_required"])
+            self.assertEqual(report["snapshot_comparison"]["status"], "unverified")
+
+    def test_replayed_prior_counts_coverage_only_once(self):
+        old = self.fixture("old", [realis()])
+        report = run(REALIS, [old, old], prior=[old], start="2026-01", end="2026-01")
+        self.assertEqual(report["coverage"]["valid_by_month"], {"2026-01": 1})
+        self.assertFalse(report["review_required"])
+        self.assertEqual(report["batches"][0]["outcome"], "repeated_file")
+        full = run(REALIS, [old], prior=[old], start="2026-01", end="2026-01", complete_snapshots=True)
+        self.assertEqual(full["snapshot_comparison"]["missing_occurrences"], 0)
+        self.assertFalse(full["review_required"])
+
+    def test_extra_month_flagged(self):
+        path = self.fixture("extra", [hdb(), hdb(month="2026-02")])
+        report = run(HDB, [path], start="2026-01", end="2026-01")
+        self.assertTrue(report["review_required"])
+        self.assertEqual(report["batches"][0]["conflicts"]["outside_window"], 1)
+        self.assertEqual(report["batches"][0]["proposed_additions"], 1)
+
+    def test_single_disappearance_changes_an_otherwise_clean_report(self):
+        a, b = realis(), realis(address="12A SYNTHETIC ROAD #04-10")
+        prior, current = self.fixture("earlier", [a, b]), self.fixture("later", [a])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--source", REALIS, "--prior", str(prior), "--start", "2026-01",
+                  "--end", "2026-01", "--complete-snapshots", str(current)])
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["review_required"])
+        self.assertEqual(report["snapshot_comparison"]["missing_occurrences"], 1)
+        self.assertEqual(report["batches"][0]["outcome"], "review_required")

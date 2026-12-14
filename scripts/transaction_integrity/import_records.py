@@ -13,8 +13,9 @@ from . import core
 
 HDB, REALIS, URA = "data_gov_hdb", "realis", "ura_private"
 SOURCES = (HDB, REALIS, URA)
-VERSION = "2"
-UNIT = re.compile(r"[0-9]+[A-Z]?\s+[^#]+\s+#[0-9]+-[0-9]+")
+VERSION = "3"
+UNIT = re.compile(r"[0-9]+[A-Z]?\s+[^#]+\s+#(0*[1-9][0-9]*)-(0*[1-9][0-9]*)")
+LANDED_TYPES = {"Terrace House", "Semi-Detached House", "Detached House"}
 BULK = re.compile(r"\b(?:ETC|EN[ -]?BLOC|BULK|COLLECTIVE SALE)\b")
 MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 
@@ -23,16 +24,23 @@ class Invalid(ValueError):
     """Only static error codes may be included in aggregate reports."""
 
 
-def value(row, *names):
+def value(row, *names, canonical=None):
+    canonical = canonical or core.normalize_text
+    first = None
     for name in names:
         item = row.get(name)
         if item is None:
             continue
         if isinstance(item, (dict, list, bool)):
             raise Invalid("invalid_field_type")
-        if str(item).strip():
-            return str(item).strip()
-    return None
+        raw = str(item).strip()
+        if not raw:
+            continue
+        if first is None:
+            first = raw
+        elif canonical(first) != canonical(raw):
+            raise Invalid("conflicting_aliases")
+    return first
 
 
 def label(row, *names):
@@ -49,6 +57,11 @@ def number(raw, code, *, required=False):
         raise Invalid(code)
     raw = raw.rstrip("0").rstrip(".") if "." in raw else raw
     return re.sub(r"^0+(?=[0-9])", "", raw)
+
+
+def numeric_field(row, code, *names, required=False):
+    raw = value(row, *names, canonical=lambda v: number(v, code))
+    return number(raw, code, required=required)
 
 
 def period(raw, *, day=False):
@@ -68,7 +81,9 @@ def realis_date(raw):
 def unit_identity(address, bulk, units):
     text = core.normalize_text(address)
     if not bulk and units in (None, 1) and UNIT.fullmatch(text):
-        return core.normalize_transaction_address(text)
+        normalized = core.normalize_transaction_address(text)
+        if UNIT.fullmatch(normalized):
+            return normalized
     return None
 
 
@@ -112,14 +127,17 @@ def private(source, row):
             raise Invalid("invalid_date")
         when = period(f"20{contract[2:]}-{contract[:2]}")
     else:
-        when = realis_date(value(row, "sale_date_iso", "sale_date", "transaction_date", "Sale Date"))
+        when = realis_date(value(row, "sale_date_iso", "sale_date", "transaction_date", "Sale Date",
+                                 canonical=realis_date))
 
     address = label(row, "address", "Address")
+    if is_api and address and "#" in address:
+        raise Invalid("unexpected_api_unit")
     project = label(row, "project_name", "project", "Project Name")
     street = label(row, "street_name", "street", "Street Name")
     if not address and not (is_api and (project or street)):
         raise Invalid("missing_location")
-    count = number(value(row, "number_of_units", "noOfUnits", "Number of Units"), "invalid_units")
+    count = numeric_field(row, "invalid_units", "number_of_units", "noOfUnits", "Number of Units")
     if count and ("." in count or len(count) > 9):
         raise Invalid("invalid_units")
     units = int(count) if count else None
@@ -139,9 +157,9 @@ def private(source, row):
         date_basis="contract" if is_api else "sale",
         project=project, street=core.normalize_address(street) or None,
         address=address, unit_identity=None if is_api else unit_identity(address, bulk, units),
-        price=number(value(row, "transacted_price", "price", "transaction_price", "Transacted Price ($)"),
-                     "invalid_price", required=True),
-        area_sqm=number(value(row, "area_sqm", "area", "floor_area_sqm", "Area (SQM)"), "invalid_area"),
+        price=numeric_field(row, "invalid_price", "transacted_price", "price", "transaction_price",
+                            "Transacted Price ($)", required=True),
+        area_sqm=numeric_field(row, "invalid_area", "area_sqm", "area", "floor_area_sqm", "Area (SQM)"),
         area_basis=label(row, "type_of_area", "typeOfArea", "area_basis", "Type of Area"),
         property_type=core.canonical_property_type(kind) or kind,
         classification=kind, sale_category=sale_category(category),
@@ -195,7 +213,9 @@ def stage(source, rows):
                 record.conflict_codes.add("bulk")
             if data.get("multi_unit"):
                 record.conflict_codes.add("multi_unit")
-            if source == REALIS and "#" in data["address"] and not data["unit_identity"]:
+            if (source == REALIS and not data["unit_identity"]
+                    and ("#" in data["address"] or data["property_type"] not in LANDED_TYPES
+                         or data["area_basis"] == "STRATA" or (data["classification"] or "").startswith("STRATA "))):
                 record.conflict_codes.add("unresolved_unit")
         except Invalid as exc:
             record.validation_codes.append(str(exc))

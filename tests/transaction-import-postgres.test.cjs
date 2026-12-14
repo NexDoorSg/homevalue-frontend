@@ -55,8 +55,8 @@ test('transaction import foundation on disposable PostgreSQL', {
   const batch = `INSERT INTO transaction_import.batches(source, source_reference, file_sha256, parser_version)
     VALUES ('data_gov_hdb', 'synthetic', repeat('a',64), '1')`
   const record = (line, occurrence) => `INSERT INTO transaction_import.records
-    (batch_id,row_number,raw_fields,normalised,fingerprint,occurrence,result,conflict_codes)
-    SELECT id,${line},'{"month":"2026-01"}','{"period":"2026-01","precision":"month"}',repeat('b',64),${occurrence},
+    (batch_id,source,row_number,raw_fields,normalised,fingerprint,occurrence,result,conflict_codes)
+    SELECT id,source,${line},'{"month":"2026-01"}','{"period":"2026-01","precision":"month"}',repeat('b',64),${occurrence},
            'ambiguous',ARRAY['live_key_collision'] FROM transaction_import.batches`
   await rejects('BEGIN;' + batch + ';' + record(1, 1) + ';' + record(2, 1), '23505')
   await db.exec('ROLLBACK')
@@ -68,8 +68,8 @@ test('transaction import foundation on disposable PostgreSQL', {
     SET normalised = normalised || '{"unit_identity":"1 TEST WAY #01-02"}'::jsonb`, '23514')
   await rejects("UPDATE transaction_import.records SET result = 'exact'", '23514')
   await db.exec(`INSERT INTO transaction_import.records
-    (batch_id,row_number,raw_fields,result,validation_codes)
-    SELECT id,3,'{"month":"bad"}','invalid',ARRAY['invalid_date'] FROM transaction_import.batches`)
+    (batch_id,source,row_number,raw_fields,result,validation_codes)
+    SELECT id,source,3,'{"month":"bad"}','invalid',ARRAY['invalid_date'] FROM transaction_import.batches`)
   await rejects("UPDATE transaction_import.records SET review_status = 'not_required'", '23514')
   assert.deepEqual(await rows('SELECT total, ambiguous, invalid, pending_review FROM transaction_import.batch_counts'),
     [{ total: 3, ambiguous: 2, invalid: 1, pending_review: 3 }])
@@ -90,6 +90,38 @@ test('transaction import foundation on disposable PostgreSQL', {
     assert.deepEqual(await rows('SELECT * FROM transaction_import.' + relation), [])
   }
   await db.exec('ROLLBACK')
+  await db.exec(`INSERT INTO transaction_import.batches(source, source_reference, file_sha256, parser_version)
+    VALUES ('ura_private','api',repeat('c',64),'3'),('realis','export',repeat('d',64),'3')`)
+  const insert = (source, doc, flags = '{}') => `INSERT INTO transaction_import.records
+    (batch_id,source,row_number,raw_fields,normalised,fingerprint,occurrence,result,conflict_codes)
+    SELECT id,source,1,'{}','${JSON.stringify(doc)}',repeat('e',64),1,'new','${flags}'
+    FROM transaction_import.batches WHERE source='${source}'`
+  const api = { period: '2026-01', precision: 'month', unit_identity: null }
+  const unit = { period: '2024-02-29', precision: 'day', unit_identity: '12 TEST RD #04-09',
+    property_type: 'Apartment', number_of_units: 1 }
+  await t.test('API precision and live claims follow the parent batch', async () => {
+    await rejects(insert('ura_private', unit, '{live_key_unknown}'), '23514')
+    await rejects(insert('ura_private', { ...api, unit_identity: unit.unit_identity }, '{live_key_unknown}'), '23514')
+    await rejects(insert('ura_private', api), '23514')
+    await db.exec(insert('ura_private', api, '{live_key_unknown}'))
+    const update = changes => `UPDATE transaction_import.records SET ${changes} WHERE source='ura_private'`
+    await rejects(update("result='exact',matched_live=true"), '23514')
+    await rejects(update("source='data_gov_hdb'"), '23503')
+    await db.exec(update("result='exact',matched_prior=true"))
+  })
+  await t.test('calendar dates, unit identity and review status are enforced', async () => {
+    for (const bad of [{ period: '2026-02-29' }, { period: '2026-02-31' }, { period: '2026-13-01' },
+      { unit_identity: null }, { unit_identity: '12 TEST RD #00-00' }, { number_of_units: 2 },
+      { bulk: true }, { precision: 'month', period: '2026-01' }]) {
+      await rejects(insert('realis', { ...unit, ...bad }), '23514')
+    }
+    await db.exec(insert('realis', unit))
+    const update = changes => `UPDATE transaction_import.records SET ${changes} WHERE source='realis'`
+    await rejects(update("validation_codes=ARRAY['invalid_price']"), '23514')
+    await rejects(update("review_status='reviewed',reviewed_at=now(),reviewed_by=' '"), '23514')
+    await rejects(update("result='exact',matched_live=true,conflict_codes=ARRAY['multiple_live_candidates']"), '23514')
+    await db.exec(update("result='exact',matched_live=true,review_status='not_required'"))
+  })
   assert.deepEqual(await rows('SELECT * FROM public.property_transactions_v2 ORDER BY id'), original)
   assert.deepEqual(await proof(), before)
 })
