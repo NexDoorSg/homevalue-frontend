@@ -8,11 +8,12 @@ import hashlib
 import io
 import json
 from collections import Counter, defaultdict
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from . import core
-from .import_records import HDB, REALIS, SOURCES, URA, VERSION, label, number, period, stage, value
+from .import_records import HDB, REALIS, SOURCES, URA, VERSION, label, number, period, sale_category, stage, value
 
 
 def unique_fields(pairs):
@@ -79,7 +80,7 @@ def live_shape(row):
         floor_range=label(row, "floor_level"), lease_year=value(row, "completion_year"),
         area_sqm=number(value(row, "floor_area_sqm"), "invalid_area"),
         property_type=kind if source == HDB else core.canonical_property_type(kind),
-        sale_category=core.canonical_activity(sale),
+        sale_category=sale_category(sale),
     )
 
 
@@ -123,15 +124,16 @@ def anchors(source, data):
 class Reference:
     """One source's earlier snapshots plus an optional mixed-source live export."""
 
-    def __init__(self, source, live=()):
+    def __init__(self, source, live=None):
         self.source = source
+        self.has_snapshot = live is not None
         self.files = set()
         self.multiplicity = Counter()
         self.candidates = defaultdict(set)
         self.keys = defaultdict(set)
         self.shared = defaultdict(set)
         # Index only the keys needed for comparison, never retain raw live rows.
-        for i, row in enumerate(live):
+        for i, row in enumerate(live if live is not None else ()):
             data = live_shape(row)
             ref = ("live", i)
             if row.get("address") and source != URA:
@@ -200,8 +202,9 @@ class Reference:
                 r.result = "exact"
                 if different_prior:
                     flags.add("multiple_prior_candidates")
-                if r.matched_prior and not r.matched_live and any(t == "live" for t, _ in related):
-                    flags.add("live_disagreement")
+                if self.has_snapshot and r.matched_prior and not r.matched_live:
+                    flags.add("live_disagreement" if any(t == "live" for t, _ in refs)
+                              else "prior_unconfirmed_in_snapshot")
             elif refs or flags - {"live_key_unknown"}:
                 if (len(refs) == 1 and source == REALIS and data["unit_identity"]
                         and not (flags - {"live_key_collision"})
@@ -245,21 +248,34 @@ def coverage(months, start=None, end=None):
     return dict(valid_by_month=months, start=first, end=last, missing_months=missing)
 
 
+def day_coverage(days):
+    observed = sorted(date.fromisoformat(day) for day in days)
+    one = timedelta(days=1)
+    gaps = [dict(start=str(a + one), end=str(b - one), days=(b - a).days - 1)
+            for a, b in zip(observed, observed[1:]) if b - a > one]
+    return dict(first=min(days, default=None), last=max(days, default=None),
+                unobserved_intervals=gaps)
+
+
 def run(source, files, *, prior=(), live=None, start=None, end=None):
     if start:
         period(start)
     if end:
         period(end)
-    reference = Reference(source, read_file(live, None)[1] if live else ())
+    reference = Reference(source, read_file(live, None)[1] if live else None)
     reports = []
     combined = Counter()
+    days = set()
+    checked = set()
     for history, paths in ((True, prior), (False, files)):
         for path in paths:
             checksum, rows = read_file(path, source)
-            if checksum in reference.files:
+            # A previous export does not prove that its rows reached the database.
+            if checksum in reference.files and (history or not live or checksum in checked):
                 if not history:
                     reports.append(dict(sha256=checksum, outcome="repeated_file", proposed_additions=0))
                 continue
+            replay = checksum in reference.files
             reference.files.add(checksum)
             records = list(stage(source, rows))
             reference.compare(records)
@@ -267,6 +283,9 @@ def run(source, files, *, prior=(), live=None, start=None, end=None):
                 if any(r.validation_codes for r in records):
                     raise ValueError("invalid prior")
                 continue
+            checked.add(checksum)
+            if source == REALIS:
+                days.update(r.normalised["period"] for r in records if r.normalised)
             results = Counter(r.result for r in records)
             conflicts = Counter(code for r in records for code in r.conflict_codes)
             errors = Counter(code for r in records for code in r.validation_codes)
@@ -275,7 +294,7 @@ def run(source, files, *, prior=(), live=None, start=None, end=None):
             window = coverage(months)
             review = conflicts or errors or not records or window["missing_months"]
             reports.append(dict(
-                sha256=checksum, rows=len(records), coverage=window,
+                sha256=checksum, rows=len(records), coverage=window, replay_of_prior=replay,
                 outcome="review_required" if review else "reconciled",
                 exact_matches=results["exact"], proposed_additions=results["new"],
                 matched_prior=sum(r.matched_prior for r in records),
@@ -285,9 +304,14 @@ def run(source, files, *, prior=(), live=None, start=None, end=None):
                 conflict_rows=sum(bool(r.conflict_codes) for r in records),
                 duplicate_occurrences=conflicts["repeated_occurrence"],
             ))
-    return dict(mode="offline_dry_run", source=source, parser_version=VERSION,
+    window = coverage(combined, start, end)
+    if source == REALIS:
+        window["sale_dates"] = day_coverage(days)
+    review = bool(window["missing_months"] or window.get("sale_dates", {}).get("unobserved_intervals")
+                  or not combined or any(b["outcome"] == "review_required" for b in reports))
+    return dict(mode="offline_dry_run", source=source, parser_version=VERSION, review_required=review,
                 live_snapshot_supplied=bool(live), prior_files=len(prior),
-                coverage=coverage(combined, start, end), batches=reports)
+                coverage=window, batches=reports)
 
 
 def main(argv=None):

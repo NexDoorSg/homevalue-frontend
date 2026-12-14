@@ -219,3 +219,46 @@ class OfflineCLI(unittest.TestCase):
                 main(["--source", REALIS, str(good), str(path)])
             self.assertEqual(out.getvalue(), "")
             self.assertNotIn("#04-09", err.getvalue())
+
+    def test_prior_is_not_proof_of_live_import(self):
+        prior = self.fixture("prior.json", [realis()])
+        live = self.fixture("live.json", [])
+        batch = self.fixture("overlap.json", [realis(), realis(address="3 TEST WAY #01-01")])
+        for current in (prior, batch):
+            report = run(REALIS, [current, current], prior=[prior], live=live)
+            first, replay = report["batches"]
+            self.assertTrue(report["review_required"])
+            self.assertEqual(first["outcome"], "review_required")
+            self.assertEqual(first["matched_live"], 0)
+            self.assertEqual(first["conflicts"]["prior_unconfirmed_in_snapshot"], 1)
+            self.assertEqual(first["proposed_additions"], int(current == batch))
+            self.assertEqual(replay["outcome"], "repeated_file")
+
+    def test_live_recheck_accepts_compact_sale_type(self):
+        source = self.fixture("prior.json", [realis(type_of_sale="New Sale")])
+        live = self.fixture("live.json", [dict(source=REALIS, address=realis()["address"],
+            transaction_date="2026-01-28", transaction_price="1000000.50", project_name="TEST COURT",
+            floor_area_sqm=95, unit_type="Apartment", property_subtype="NewSale")])
+        report = run(REALIS, [source], prior=[source], live=live)
+        self.assertFalse(report["review_required"])
+        self.assertEqual(report["batches"][0]["matched_live"], 1)
+        self.assertEqual(report["batches"][0]["proposed_additions"], 0)
+
+    def test_nett_and_category_aliases(self):
+        before = realis(**{"Nett Price($)": "950,000"})
+        changed, = compare(REALIS, [realis(**{"Nett Price($)": "960,000"})], prior=[before])
+        self.assertEqual(changed.normalised["nett_price"], "960000")
+        self.assertEqual(changed.result, "potential_correction")
+        same, = compare(REALIS, [realis(type_of_sale="SubSale", **{"Nett Price($)": "-"})],
+                        prior=[realis()])
+        self.assertEqual(same.result, "exact")
+        self.assertIsNone(same.normalised["nett_price"])
+
+    def test_daily_coverage_combines_files_without_inventing_monthly_dates(self):
+        a = self.fixture("aug.json", [realis(sale_date_iso="2026-08-25")])
+        b = self.fixture("sep.json", [realis(sale_date_iso="2026-09-01")])
+        report = run(REALIS, [b, a])
+        self.assertTrue(report["review_required"])
+        self.assertEqual(report["coverage"]["sale_dates"]["unobserved_intervals"],
+                         [dict(start="2026-08-26", end="2026-08-31", days=6)])
+        self.assertNotIn("sale_dates", run(HDB, [self.fixture("flat.json", [hdb()])])["coverage"])

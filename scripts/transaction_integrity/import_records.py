@@ -13,7 +13,7 @@ from . import core
 
 HDB, REALIS, URA = "data_gov_hdb", "realis", "ura_private"
 SOURCES = (HDB, REALIS, URA)
-VERSION = "1"
+VERSION = "2"
 UNIT = re.compile(r"[0-9]+[A-Z]?\s+[^#]+\s+#[0-9]+-[0-9]+")
 BULK = re.compile(r"\b(?:ETC|EN[ -]?BLOC|BULK|COLLECTIVE SALE)\b")
 MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
@@ -100,6 +100,10 @@ def hdb(row):
     )
 
 
+def sale_category(raw):
+    return {"NEWSALE": "New Sale", "SUBSALE": "Sub Sale"}.get(raw) or core.canonical_activity(raw) or raw
+
+
 def private(source, row):
     is_api = source == URA
     if is_api:
@@ -129,6 +133,7 @@ def private(source, row):
     bulk = (str(bulk_field).upper() in ("TRUE", "1") or
             bool(BULK.search(f"{address or ''} {category or ''}")) or
             (address or "").count("#") > 1)
+    nett = value(row, "nettPrice", "nett_price", "Nett Price($)", "Nett Price ($)")
     return dict(
         period=when, precision="month" if is_api else "day",
         date_basis="contract" if is_api else "sale",
@@ -139,14 +144,14 @@ def private(source, row):
         area_sqm=number(value(row, "area_sqm", "area", "floor_area_sqm", "Area (SQM)"), "invalid_area"),
         area_basis=label(row, "type_of_area", "typeOfArea", "area_basis", "Type of Area"),
         property_type=core.canonical_property_type(kind) or kind,
-        classification=kind, sale_category=core.canonical_activity(category) or category,
+        classification=kind, sale_category=sale_category(category),
         number_of_units=units, multi_unit=units > 1 if units else None, bulk=bulk,
         floor_range=label(row, "floorRange", "floor_range", "storey_range"),
         tenure=label(row, "tenure", "Tenure"), district=label(row, "district", "postal_district", "Postal District"),
         completion=label(row, "completion_date", "Completion Date"),
         purchaser_address_indicator=label(row, "purchaser_address_indicator", "Purchaser Address Indicator"),
         market_segment=label(row, "marketSegment", "market_segment"),
-        nett_price=number(value(row, "nettPrice", "nett_price"), "invalid_nett_price"),
+        nett_price=number(None if nett == "-" else nett, "invalid_nett_price"),
     )
 
 
