@@ -1,25 +1,25 @@
 {
   "betas": {
-    "low": 0.0108,
-    "mid": 0.031,
-    "high": 0.0443,
-    "vhigh": 0.0544
+    "low": 0.0129,
+    "mid": 0.0309,
+    "high": 0.0478,
+    "vhigh": 0.0502
   },
   "meta": {
-    "updated": "2026-08-01",
+    "updated": "2027-01-01",
     "source": "scheduled recompute (scripts/floor_beta_recompute/recompute_floor_betas.py)",
     "method": "within-project-demeaned pooled OLS  ln(psm) ~ b*ln(floor) + g*ln(area)  over condo/EC transactions in the last 5y, pooled by project-max-floor height tier (low<=12 / mid 13-24 / high 25-40 / vhigh>40)",
     "samples": {
-      "low": 29773,
-      "mid": 59741,
-      "high": 18205,
-      "vhigh": 2682
+      "low": 24827,
+      "mid": 54331,
+      "high": 18771,
+      "vhigh": 5065
     },
     "projects": {
-      "low": 653,
-      "mid": 418,
-      "high": 123,
-      "vhigh": 16
+      "low": 652,
+      "mid": 449,
+      "high": 154,
+      "vhigh": 24
     },
     "warnings": []
   }
